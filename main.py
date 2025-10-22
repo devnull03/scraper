@@ -124,7 +124,9 @@ async def scrape(
                 raise ValueError(f"Unsupported engine: {engine}")
 
             page = await browser.new_page()
-            await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+            await page.goto(url, wait_until="networkidle", timeout=timeout)
+
+            await page.wait_for_timeout(2000)
 
             await preprocess_page(page)
 
@@ -203,6 +205,24 @@ async def preprocess_page(page: Page):
                             {"src": src, "alt": alt or ""},
                         )
 
+                # Also check for picture > source elements
+                iframe_sources = frame_loc.locator("picture source, source[srcset]")
+                src_count = await iframe_sources.count()
+                for j in range(src_count):
+                    srcset = await iframe_sources.nth(j).get_attribute("srcset")
+                    if srcset:
+                        first_src = srcset.split(",")[0].split()[0]
+                        await page.evaluate(
+                            """(data) => {
+                                const img = document.createElement('img');
+                                img.src = data.src;
+                                img.setAttribute('data-from-iframe', 'true');
+                                img.setAttribute('data-from-srcset', 'true');
+                                document.body.appendChild(img);
+                            }""",
+                            {"src": first_src},
+                        )
+
                 iframe_videos = frame_loc.locator("video")
                 vid_count = await iframe_videos.count()
                 for j in range(vid_count):
@@ -217,6 +237,20 @@ async def preprocess_page(page: Page):
                             }""",
                             src,
                         )
+                    else:
+                        source_locator = iframe_videos.nth(j).locator("source")
+                        if await source_locator.count() > 0:
+                            source_src = await source_locator.first.get_attribute("src")
+                            if source_src:
+                                await page.evaluate(
+                                    """(src) => {
+                                        const video = document.createElement('video');
+                                        video.src = src;
+                                        video.setAttribute('data-from-iframe', 'true');
+                                        document.body.appendChild(video);
+                                    }""",
+                                    source_src,
+                                )
 
                 iframe_text = await frame_loc.locator("body").inner_text()
                 if iframe_text.strip():
