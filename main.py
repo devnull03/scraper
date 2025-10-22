@@ -226,6 +226,7 @@ async def preprocess_page(page: Page):
                 iframe_videos = frame_loc.locator("video")
                 vid_count = await iframe_videos.count()
                 for j in range(vid_count):
+                    # Check video src attribute
                     src = await iframe_videos.nth(j).get_attribute("src")
                     if src:
                         await page.evaluate(
@@ -237,20 +238,37 @@ async def preprocess_page(page: Page):
                             }""",
                             src,
                         )
-                    else:
-                        source_locator = iframe_videos.nth(j).locator("source")
-                        if await source_locator.count() > 0:
-                            source_src = await source_locator.first.get_attribute("src")
-                            if source_src:
-                                await page.evaluate(
-                                    """(src) => {
-                                        const video = document.createElement('video');
-                                        video.src = src;
-                                        video.setAttribute('data-from-iframe', 'true');
-                                        document.body.appendChild(video);
-                                    }""",
-                                    source_src,
-                                )
+
+                    # Check poster attribute (inject as img, not video)
+                    poster = await iframe_videos.nth(j).get_attribute("poster")
+                    if poster:
+                        await page.evaluate(
+                            """(src) => {
+                                const img = document.createElement('img');
+                                img.src = src;
+                                img.setAttribute('data-from-iframe', 'true');
+                                img.setAttribute('data-is-poster', 'true');
+                                img.alt = 'Video poster';
+                                document.body.appendChild(img);
+                            }""",
+                            poster,
+                        )
+
+                    # Check all source tags inside this video
+                    source_locator = iframe_videos.nth(j).locator("source")
+                    source_count = await source_locator.count()
+                    for k in range(source_count):
+                        source_src = await source_locator.nth(k).get_attribute("src")
+                        if source_src:
+                            await page.evaluate(
+                                """(src) => {
+                                    const video = document.createElement('video');
+                                    video.src = src;
+                                    video.setAttribute('data-from-iframe', 'true');
+                                    document.body.appendChild(video);
+                                }""",
+                                source_src,
+                            )
 
                 iframe_text = await frame_loc.locator("body").inner_text()
                 if iframe_text.strip():
@@ -275,6 +293,9 @@ async def preprocess_page(page: Page):
 
 async def extract_text(page: Page) -> dict[str, Any]:
     text_elements_locator = page.locator("body")
+
+    # console.print(await text_elements_locator.evaluate("node => Array.from(node.querySelectorAll('source')).map(v => v.src)"))
+
     all_texts = await text_elements_locator.all_inner_texts()
 
     cleaned_texts = [text.strip() for text in all_texts if text.strip()]
@@ -286,19 +307,42 @@ async def extract_videos(page: Page) -> dict[str, Any]:
     video_urls = set()
     video_locators = page.locator("video")
 
+
     output_dir = Path("scraped_data/videos")
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    for i in range(await video_locators.count()):
+    video_locators_count = await video_locators.count()
+    console.print(f"[dim cyan]Found {video_locators_count} video locators[/dim cyan]")
+
+    for i in range(video_locators_count):
+        # try:
+        #     video_html = await video_locators.nth(i).evaluate("el => el.outerHTML")
+        #     console.print(f"[dim yellow]Video {i} HTML:[/dim yellow]")
+        #     console.print(f"[dim]{video_html[:200]}...[/dim]")
+        # except Exception as e:
+        #     console.print(f"[dim red]Could not get HTML for video {i}: {e}[/dim red]")
+
         src = await video_locators.nth(i).get_attribute("src")
         if src:
             video_urls.add(src)
-        else:
-            source_locator = video_locators.nth(i).locator("source")
-            if await source_locator.count() > 0:
-                source_src = await source_locator.first.get_attribute("src")
-                if source_src:
-                    video_urls.add(source_src)
+        
+        # console.print(await video_locators.nth(i).evaluate("node => node.currentSrc"))
+
+        source_locator = video_locators.nth(i).locator("source")
+        source_count = await source_locator.count()
+        for j in range(source_count):
+            source_src = await source_locator.nth(j).get_attribute("src")
+            if source_src:
+                video_urls.add(source_src)
+
+        track_locator = video_locators.nth(i).locator("track")
+        track_count = await track_locator.count()
+        for j in range(track_count):
+            track_src = await track_locator.nth(j).get_attribute("src")
+            if track_src:
+                video_urls.add(track_src)
+
+    console.print(f"[dim cyan]Extracted {len(video_urls)} unique video URLs[/dim cyan]")
 
     downloaded_videos = []
 
@@ -323,6 +367,9 @@ async def extract_videos(page: Page) -> dict[str, Any]:
                         downloaded_videos.append(
                             {"url": url, "saved_path": str(filepath)}
                         )
+                        console.print(
+                            f"[dim green]Downloaded video: {filename}[/dim green]"
+                        )
             except Exception as e:
                 console.print(f"[dim red]Failed to download {url}: {e}[/dim red]")
 
@@ -345,6 +392,14 @@ async def extract_images(page: Page) -> dict[str, Any]:
         alt = await image_locators.nth(i).get_attribute("alt")
         if src:
             image_urls.add((src, alt or ""))
+
+        srcset = await image_locators.nth(i).get_attribute("srcset")
+        if srcset:
+            # srcset format: "image1.jpg 1x, image2.jpg 2x" or "image1.jpg 800w, image2.jpg 1600w"
+            for entry in srcset.split(","):
+                url_part = entry.strip().split()[0]
+                if url_part:
+                    image_urls.add((url_part, alt or ""))
 
     downloaded_images = []
 
@@ -385,14 +440,22 @@ async def extract_metadata(page: Page) -> dict[str, Any]:
     description_element = page.locator('meta[name="description"]')
     description = None
     if await description_element.count() > 0:
-        description = await description_element.get_attribute("content")
+        description = await description_element.first.get_attribute("content")
 
     og_image_element = page.locator('meta[property="og:image"]')
-    og_image = None
-    if await og_image_element.count() > 0:
-        og_image = await og_image_element.get_attribute("content")
+    og_images = []
+    og_count = await og_image_element.count()
+    for i in range(og_count):
+        content = await og_image_element.nth(i).get_attribute("content")
+        if content: 
+            og_images.append(content)
 
-    metadata = {"title": title, "description": description, "og_image": og_image}
+    metadata = {
+        "title": title, 
+        "description": description, 
+        "og_images": og_images, 
+        "og_image": og_images[0] if og_images else None  
+    }
 
     return {
         "name": "extract_metadata",
