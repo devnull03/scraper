@@ -4,26 +4,153 @@ import json
 
 # import os
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Literal
 from datetime import datetime
-from playwright.async_api import async_playwright, Page
 from dataclasses import dataclass, asdict
+
+import aiohttp
+from camoufox.async_api import AsyncCamoufox
+from playwright.async_api import Page, async_playwright
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.panel import Panel
 from rich.table import Table
-from rich import print as rprint
-import aiohttp
 
 console = Console()
 
+MIN_IMAGE_DIMENSION = 40 
 
-# Main flow:
-# 1. Initialize browser (chromium/camoufox? this one seems good for stealth)
-# 2. Navigate to URL and get page content
-# 3. Run all processor functions concurrently on the page
-# 4. Aggregate results
-# 5. Return structured response
+
+async def screenshot_element(
+    element,
+    output_dir: Path,
+    index: int,
+    src: str | None = None,
+    alt: str | None = None,
+    min_dimension: int = MIN_IMAGE_DIMENSION,
+) -> dict[str, Any] | None:
+    try:
+        box = await element.bounding_box()
+        if box is None or box["width"] < 1 or box["height"] < 1:
+            console.print(
+                f"[dim yellow]Skipped element {index} (no dimensions)[/dim yellow]"
+            )
+            return None
+
+        if box["width"] < min_dimension or box["height"] < min_dimension:
+            console.print(
+                f"[dim yellow]Skipped element {index} (too small: {box['width']:.0f}x{box['height']:.0f})[/dim yellow]"
+            )
+            return None
+
+        if src:
+            filename = src.split("/")[-1].split("?")[0]
+            if not filename or filename == "":
+                filename = f"image_{index}"
+        else:
+            filename = f"image_{index}"
+
+        if "." not in filename:
+            filename = f"{filename}.png"
+        else:
+            filename = filename.rsplit(".", 1)[0] + ".png"
+
+        filepath = output_dir / filename
+
+        if filepath.exists():
+            console.print(f"[dim yellow]Skipped (exists): {filename}[/dim yellow]")
+            return {
+                "index": index,
+                "src": src or "",
+                "alt": alt or "",
+                "saved_path": str(filepath),
+                "method": "screenshot",
+                "dimensions": {"width": box["width"], "height": box["height"]},
+            }
+
+        await element.scroll_into_view_if_needed()
+        await asyncio.sleep(0.1)  # Small delay for rendering
+        await element.screenshot(path=str(filepath))
+
+        console.print(
+            f"[dim green]Screenshot: {filename} ({box['width']:.0f}x{box['height']:.0f})[/dim green]"
+        )
+
+        return {
+            "index": index,
+            "src": src or "",
+            "alt": alt or "",
+            "saved_path": str(filepath),
+            "method": "screenshot",
+            "dimensions": {"width": box["width"], "height": box["height"]},
+        }
+
+    except Exception as e:
+        console.print(f"[dim red]Failed to screenshot element {index}: {e}[/dim red]")
+        return None
+
+
+async def download_file(
+    session: aiohttp.ClientSession,
+    url: str,
+    output_dir: Path,
+    filename: str | None = None,
+    file_extension: str | None = None,
+    metadata: dict[str, Any] | None = None,
+    timeout: int = 30,
+    skip_if_exists: bool = True,
+) -> dict[str, Any] | None:
+    try:
+        if url.startswith("//"):
+            url = "https:" + url
+        elif url.startswith("/"):
+            return None
+
+        if not filename:
+            filename = url.split("/")[-1].split("?")[0]
+            if not filename:
+                filename = f"download_{hash(url)}"
+
+        if file_extension:
+            if "." in filename:
+                filename = filename.rsplit(".", 1)[0]
+            filename = f"{filename}.{file_extension.lstrip('.')}"
+
+        filepath = output_dir / filename
+
+        if skip_if_exists and filepath.exists():
+            console.print(f"[dim yellow]Skipped (exists): {filename}[/dim yellow]")
+            result = {
+                "url": url,
+                "saved_path": str(filepath),
+            }
+            if metadata:
+                result.update(metadata)
+            return result
+
+        async with session.get(
+            url, timeout=aiohttp.ClientTimeout(total=timeout)
+        ) as response:
+            if response.status == 200:
+                content = await response.read()
+                filepath.write_bytes(content)
+
+                result = {
+                    "url": url,
+                    "saved_path": str(filepath),
+                }
+
+                if metadata:
+                    result.update(metadata)
+
+                console.print(f"[dim green]Downloaded: {filename}[/dim green]")
+                return result
+
+    except Exception as e:
+        console.print(f"[dim red]Failed to download {url}: {e}[/dim red]")
+
+    return None
+
 
 type ProcessorType = list[Callable[[Page], Awaitable[dict[str, Any]]]]
 
@@ -100,41 +227,29 @@ async def main(url: str, processors: ProcessorType):
 
 
 async def scrape(
-    url: str, processors: ProcessorType, engine: str = "chromium", timeout: int = 60000
+    url: str,
+    processors: ProcessorType,
+    engine: str = "camoufox",
+    timeout: int = 60000,
+    headless: bool | Literal["virtual"] = True,
+    camoufox_options: dict[str, Any] | None = None,
 ) -> ScraperResult:
-    """
-    Args:
-        url: Target webpage URL
-        processors: List of async functions that take a Page and return dict
-        engine: Browser engine to use (chromium, firefox)
-        timeout: Navigation timeout in ms
-
-    Returns:
-        ScraperResult with metadata and all processor outputs
-    """
     start_time = asyncio.get_event_loop().time()
+    camoufox_options = camoufox_options or {}
 
-    async with async_playwright() as p:
+    async def _run_processors(browser) -> tuple[dict[str, dict[str, Any]], list[str]]:
+        page: Page | None = None
         try:
-            if engine == "chromium":
-                browser = await p.chromium.launch(headless=True)
-            elif engine == "firefox":
-                browser = await p.firefox.launch(headless=True)
-            else:
-                raise ValueError(f"Unsupported engine: {engine}")
-
             page = await browser.new_page()
             await page.goto(url, wait_until="networkidle", timeout=timeout)
-
             await page.wait_for_timeout(2000)
-
             await preprocess_page(page)
 
             tasks = [proc(page) for proc in processors]
             results = await asyncio.gather(*tasks, return_exceptions=True)
 
-            successful_results = {}
-            failed_processors = []
+            successful_results: dict[str, dict[str, Any]] = {}
+            failed_processors: list[str] = []
 
             for i, result in enumerate(results):
                 if isinstance(result, Exception):
@@ -144,38 +259,66 @@ async def scrape(
                     proc_name = result.get("name", processors[i].__name__)
                     successful_results[proc_name] = result
 
-            duration_ms = (asyncio.get_event_loop().time() - start_time) * 1000
+            return successful_results, failed_processors
+        finally:
+            if page is not None:
+                await page.close()
 
-            await browser.close()
+    try:
+        if engine == "camoufox":
+            async with AsyncCamoufox(headless=headless, **camoufox_options) as browser:
+                successful_results, failed_processors = await _run_processors(browser)
+        else:
+            async with async_playwright() as p:
+                if headless == "virtual":
+                    raise ValueError(
+                        "'virtual' headless mode is only supported with Camoufox."
+                    )
 
-            return ScraperResult(
-                url=url,
-                engine=engine,
-                success=True,
-                error=None,
-                duration_ms=duration_ms,
-                timestamp=datetime.now().isoformat(),
-                results=successful_results,
-                failed_processors=failed_processors,
-            )
+                if engine == "chromium":
+                    browser = await p.chromium.launch(headless=headless)
+                elif engine == "firefox":
+                    browser = await p.firefox.launch(headless=headless)
+                else:
+                    raise ValueError(f"Unsupported engine: {engine}")
 
-        except Exception as e:
-            duration_ms = (asyncio.get_event_loop().time() - start_time) * 1000
+                try:
+                    successful_results, failed_processors = await _run_processors(
+                        browser
+                    )
+                finally:
+                    await browser.close()
 
-            return ScraperResult(
-                url=url,
-                engine=engine,
-                success=False,
-                error=str(e),
-                duration_ms=duration_ms,
-                timestamp=datetime.now().isoformat(),
-                results={},
-                failed_processors=[],
-            )
+        duration_ms = (asyncio.get_event_loop().time() - start_time) * 1000
+
+        return ScraperResult(
+            url=url,
+            engine=engine,
+            success=True,
+            error=None,
+            duration_ms=duration_ms,
+            timestamp=datetime.now().isoformat(),
+            results=successful_results,
+            failed_processors=failed_processors,
+        )
+
+    except Exception as e:
+        duration_ms = (asyncio.get_event_loop().time() - start_time) * 1000
+
+        return ScraperResult(
+            url=url,
+            engine=engine,
+            success=False,
+            error=str(e),
+            duration_ms=duration_ms,
+            timestamp=datetime.now().isoformat(),
+            results={},
+            failed_processors=[],
+        )
 
 
 async def preprocess_page(page: Page):
-    """Extract content from iframes and inject into main page."""
+    # Extract content from iframes and inject into main page.
     try:
         iframe_count = await page.locator("iframe").count()
 
@@ -205,7 +348,6 @@ async def preprocess_page(page: Page):
                             {"src": src, "alt": alt or ""},
                         )
 
-                # Also check for picture > source elements
                 iframe_sources = frame_loc.locator("picture source, source[srcset]")
                 src_count = await iframe_sources.count()
                 for j in range(src_count):
@@ -226,7 +368,6 @@ async def preprocess_page(page: Page):
                 iframe_videos = frame_loc.locator("video")
                 vid_count = await iframe_videos.count()
                 for j in range(vid_count):
-                    # Check video src attribute
                     src = await iframe_videos.nth(j).get_attribute("src")
                     if src:
                         await page.evaluate(
@@ -254,7 +395,6 @@ async def preprocess_page(page: Page):
                             poster,
                         )
 
-                    # Check all source tags inside this video
                     source_locator = iframe_videos.nth(j).locator("source")
                     source_count = await source_locator.count()
                     for k in range(source_count):
@@ -307,7 +447,6 @@ async def extract_videos(page: Page) -> dict[str, Any]:
     video_urls = set()
     video_locators = page.locator("video")
 
-
     output_dir = Path("scraped_data/videos")
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -315,18 +454,9 @@ async def extract_videos(page: Page) -> dict[str, Any]:
     console.print(f"[dim cyan]Found {video_locators_count} video locators[/dim cyan]")
 
     for i in range(video_locators_count):
-        # try:
-        #     video_html = await video_locators.nth(i).evaluate("el => el.outerHTML")
-        #     console.print(f"[dim yellow]Video {i} HTML:[/dim yellow]")
-        #     console.print(f"[dim]{video_html[:200]}...[/dim]")
-        # except Exception as e:
-        #     console.print(f"[dim red]Could not get HTML for video {i}: {e}[/dim red]")
-
         src = await video_locators.nth(i).get_attribute("src")
         if src:
             video_urls.add(src)
-        
-        # console.print(await video_locators.nth(i).evaluate("node => node.currentSrc"))
 
         source_locator = video_locators.nth(i).locator("source")
         source_count = await source_locator.count()
@@ -344,34 +474,19 @@ async def extract_videos(page: Page) -> dict[str, Any]:
 
     console.print(f"[dim cyan]Extracted {len(video_urls)} unique video URLs[/dim cyan]")
 
-    downloaded_videos = []
-
     async with aiohttp.ClientSession() as session:
-        for url in video_urls:
-            try:
-                if url.startswith("//"):
-                    url = "https:" + url
-                elif url.startswith("/"):
-                    continue
+        download_tasks = [
+            download_file(
+                session=session,
+                url=url,
+                output_dir=output_dir,
+                file_extension="mp4",
+            )
+            for url in video_urls
+        ]
 
-                async with session.get(
-                    url, timeout=aiohttp.ClientTimeout(total=30)
-                ) as response:
-                    if response.status == 200:
-                        filename = url.split("/")[-1].split("?")[0] or "video.mp4"
-                        filepath = output_dir / filename
-
-                        content = await response.read()
-                        filepath.write_bytes(content)
-
-                        downloaded_videos.append(
-                            {"url": url, "saved_path": str(filepath)}
-                        )
-                        console.print(
-                            f"[dim green]Downloaded video: {filename}[/dim green]"
-                        )
-            except Exception as e:
-                console.print(f"[dim red]Failed to download {url}: {e}[/dim red]")
+        results = await asyncio.gather(*download_tasks)
+        downloaded_videos = [r for r in results if r is not None]
 
     return {
         "name": "extract_videos",
@@ -381,56 +496,63 @@ async def extract_videos(page: Page) -> dict[str, Any]:
 
 
 async def extract_images(page: Page) -> dict[str, Any]:
-    image_urls = set()
-    image_locators = page.locator("img")
-
     output_dir = Path("scraped_data/images")
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    for i in range(await image_locators.count()):
-        src = await image_locators.nth(i).get_attribute("src")
-        alt = await image_locators.nth(i).get_attribute("alt")
-        if src:
-            image_urls.add((src, alt or ""))
+    # Scroll through the page to trigger lazy loading
+    console.print("[dim cyan]Scrolling to load lazy images...[/dim cyan]")
+    await page.evaluate(
+        """
+        async () => {
+            const scrolls = 10;
+            const scrollDelay = 200;
+            const scrollHeight = document.body.scrollHeight;
+            const scrollStep = scrollHeight / scrolls;
+            
+            for (let i = 0; i <= scrolls; i++) {
+                window.scrollTo(0, scrollStep * i);
+                await new Promise(resolve => setTimeout(resolve, scrollDelay));
+            }
+            
+            window.scrollTo(0, 0);
+        }
+        """
+    )
 
-        srcset = await image_locators.nth(i).get_attribute("srcset")
-        if srcset:
-            # srcset format: "image1.jpg 1x, image2.jpg 2x" or "image1.jpg 800w, image2.jpg 1600w"
-            for entry in srcset.split(","):
-                url_part = entry.strip().split()[0]
-                if url_part:
-                    image_urls.add((url_part, alt or ""))
+    # Wait a bit for images to load
+    await page.wait_for_timeout(1000)
 
-    downloaded_images = []
+    image_locators = page.locator("img")
+    img_count = await image_locators.count()
+    console.print(
+        f"[dim cyan]Found {img_count} image elements to screenshot[/dim cyan]"
+    )
 
-    async with aiohttp.ClientSession() as session:
-        for url, alt in image_urls:
-            try:
-                if url.startswith("//"):
-                    url = "https:" + url
-                elif url.startswith("/"):
-                    continue
+    screenshot_tasks = []
+    for i in range(img_count):
+        img_element = image_locators.nth(i)
 
-                async with session.get(
-                    url, timeout=aiohttp.ClientTimeout(total=10)
-                ) as response:
-                    if response.status == 200:
-                        filename = url.split("/")[-1].split("?")[0] or "image.jpg"
-                        filepath = output_dir / filename
+        src = await img_element.get_attribute("src")
+        alt = await img_element.get_attribute("alt")
 
-                        content = await response.read()
-                        filepath.write_bytes(content)
+        screenshot_tasks.append(
+            screenshot_element(
+                element=img_element,
+                output_dir=output_dir,
+                index=i,
+                src=src,
+                alt=alt,
+            )
+        )
 
-                        downloaded_images.append(
-                            {"url": url, "alt": alt, "saved_path": str(filepath)}
-                        )
-            except Exception as e:
-                console.print(f"[dim red]Failed to download {url}: {e}[/dim red]")
+    console.print("[dim cyan]Taking screenshots concurrently...[/dim cyan]")
+    results = await asyncio.gather(*screenshot_tasks)
+    screenshots = [r for r in results if r is not None]
 
     return {
         "name": "extract_images",
-        "data": downloaded_images,
-        "count": len(downloaded_images),
+        "data": screenshots,
+        "count": len(screenshots),
     }
 
 
@@ -447,14 +569,35 @@ async def extract_metadata(page: Page) -> dict[str, Any]:
     og_count = await og_image_element.count()
     for i in range(og_count):
         content = await og_image_element.nth(i).get_attribute("content")
-        if content: 
+        if content:
             og_images.append(content)
 
+    downloaded_og_images = []
+    if og_images:
+        output_dir = Path("scraped_data/images")
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        async with aiohttp.ClientSession() as session:
+            download_tasks = [
+                download_file(
+                    session=session,
+                    url=url,
+                    output_dir=output_dir,
+                    metadata={"type": "og:image"},
+                    timeout=10,
+                )
+                for url in og_images
+            ]
+
+            results = await asyncio.gather(*download_tasks)
+            downloaded_og_images = [r for r in results if r is not None]
+
     metadata = {
-        "title": title, 
-        "description": description, 
-        "og_images": og_images, 
-        "og_image": og_images[0] if og_images else None  
+        "title": title,
+        "description": description,
+        "og_images": og_images,
+        "og_image": og_images[0] if og_images else None,
+        "downloaded_og_images": downloaded_og_images,
     }
 
     return {
