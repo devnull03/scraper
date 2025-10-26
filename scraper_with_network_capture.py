@@ -18,7 +18,7 @@ from rich.table import Table
 
 console = Console()
 OUTPUT_DIR = Path("scraped_data")
-
+NUM_WORKERS = 20
 
 @dataclass
 class DownloadTask:
@@ -90,7 +90,6 @@ def get_extension_from_content_type(
 async def on_response(
     response: Response,
     download_queue: asyncio.Queue,
-    captured_files: dict[str, list[dict[str, Any]]],
     seen_urls: set[str],
     session_dir: Path,
 ):
@@ -118,25 +117,9 @@ async def on_response(
         output_dir = session_dir / ("images" if resource_type == "image" else "videos")
         filepath = output_dir / filename
 
-        if filepath.exists():
-            console.print(f"[dim yellow]Skipped (exists):[/dim yellow] {filename}")
-            file_info = {
-                "url": url,
-                "filename": filename,
-                "saved_path": str(filepath),
-                "size_bytes": filepath.stat().st_size,
-            }
-            captured_files["images" if resource_type == "image" else "videos"].append(
-                file_info
-            )
-            return
-
         body = await response.body()
         download_queue.put_nowait(
             DownloadTask(url, filepath, body, resource_type, filename)
-        )
-        console.print(
-            f"[dim cyan]Queued {resource_type}:[/dim cyan] {filename} ({len(body)} bytes)"
         )
     except Exception as e:
         console.print(f"[dim red]Failed to capture {response.url}:[/dim red] {e}")
@@ -160,13 +143,13 @@ async def extract_images_and_videos(
     download_queue: asyncio.Queue = asyncio.Queue()
     workers = [
         asyncio.create_task(download_worker(download_queue, captured_files))
-        for _ in range(5)
+        for _ in range(NUM_WORKERS)
     ]
 
     page.on(
         "response",
         lambda r: asyncio.create_task(
-            on_response(r, download_queue, captured_files, seen_urls, session_dir)
+            on_response(r, download_queue, seen_urls, session_dir)
         ),
     )
 
@@ -174,24 +157,29 @@ async def extract_images_and_videos(
     error_msg = None
 
     try:
-        console.print("[cyan]Starting navigation...[/cyan]")
+        console.print(f"[cyan]Starting navigation (timeout={timeout}ms)...[/cyan]")
         await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+        console.print("[dim green]✓ Navigation complete[/dim green]")
 
-        console.print("[cyan]Scrolling to load lazy content...[/cyan]")
+        console.print("[cyan]Scrolling to load lazy content (100px/100ms)...[/cyan]")
         await page.evaluate(
             """
             async () => {
-                for (let i = 0; i <= 15; i++) {
-                    window.scrollTo(0, (document.documentElement.scrollHeight / 15) * i);
-                    await new Promise(resolve => setTimeout(resolve, 200));
+                const distance = 100;
+                const delay = 100;
+                while (document.scrollingElement.scrollTop + window.innerHeight < document.scrollingElement.scrollHeight) {
+                    document.scrollingElement.scrollBy(0, distance);
+                    await new Promise(resolve => setTimeout(resolve, delay));
                 }
             }
         """
         )
+        console.print("[dim green]✓ Scroll complete[/dim green]")
+        # await page.wait_for_timeout(1000)
 
-        console.print("[cyan]Waiting for network idle...[/cyan]")
-        await page.wait_for_load_state("networkidle", timeout=20000)
-        await page.wait_for_timeout(2000)
+        console.print("[cyan]Waiting for network idle (timeout=15000ms)...[/cyan]")
+        await page.wait_for_load_state("networkidle", timeout=15000)
+        console.print("[dim green]✓ Network idle reached[/dim green]")
 
         console.print("[cyan]Taking screenshot...[/cyan]")
         await page.screenshot(path=str(screenshot_path), full_page=True)
@@ -203,7 +191,7 @@ async def extract_images_and_videos(
         console.print("[cyan]Waiting for all downloads to complete...[/cyan]")
         await download_queue.join()
 
-        for _ in range(5):
+        for _ in range(NUM_WORKERS):
             await download_queue.put(None)
         await asyncio.gather(*workers)
 
@@ -300,12 +288,11 @@ async def scrape(
             failed_processors: list[str] = []
 
             for i, proc in enumerate(processors):
-                result = None
                 try:
                     result = await (proc(page, url, timeout) if i == 0 else proc(page))
-                    successful_results[result.get("name", proc.__name__)] = result
+                    proc_name = result.get("name", proc.__name__)
+                    successful_results[proc_name] = result
                     if result.get("error"):
-                        proc_name = result.get("name", proc.__name__)
                         failed_processors.append(f"{proc_name}: {result['error']}")
                 except Exception as e:
                     proc_name = proc.__name__
