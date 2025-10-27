@@ -2,6 +2,7 @@ import asyncio
 import json
 import sys
 import re
+import hashlib
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal
 from datetime import datetime
@@ -18,6 +19,32 @@ OUTPUT_DIR = Path("scraped_data")
 NUM_WORKERS = 5
 BATCH_SIZE = 50
 MIN_FILE_SIZE = 1500
+
+# URL patterns to skip (trackers, analytics, pixels, etc.)
+SKIP_URL_PATTERNS = [
+    "favicon.ico",
+    "google-analytics",
+    "googletagmanager",
+    "doubleclick.net",
+    "facebook.com/tr",
+    "analytics.js",
+    "gtag/js",
+    "pixel",
+    "tracker",
+    "1x1",
+    "beacon",
+    "telemetry",
+    "metrics",
+]
+
+
+def get_scroll_config(total_media: int) -> tuple[float, int]:
+    if total_media < 10:
+        return 0.10, 50
+    elif total_media < 50:
+        return 0.05, 75
+    else:
+        return 0.02, 150
 
 
 @dataclass
@@ -137,6 +164,12 @@ async def on_response(
             return
 
         url = response.url
+
+        # Skip known trackers, analytics, and pixel patterns
+        url_lower = url.lower()
+        if any(pattern in url_lower for pattern in SKIP_URL_PATTERNS):
+            return
+
         seen_urls.add(url)
 
         content_length = response.headers.get("content-length")
@@ -152,7 +185,8 @@ async def on_response(
         else:
             base_filename = url_filename or f"{resource_type}_{hash(url)}"
 
-        filename = f"{base_filename}.{ext}"
+        url_hash = hashlib.md5(url.encode()).hexdigest()[:8]
+        filename = f"{base_filename}_{url_hash}.{ext}"
         output_dir = session_dir / ("images" if resource_type == "image" else "videos")
         filepath = output_dir / filename
 
@@ -177,34 +211,30 @@ async def extract_text(page: Page) -> dict[str, Any]:
 
 async def extract_metadata(page: Page) -> dict[str, Any]:
     console.print("[cyan]Extracting metadata...[/cyan]")
-    title = await page.title()
 
-    desc_elem = page.locator('meta[name="description"]')
-    description = (
-        await desc_elem.first.get_attribute("content")
-        if await desc_elem.count() > 0
-        else None
+    # Single JS call to get all metadata at once (much faster than multiple locator queries)
+    metadata = await page.evaluate(
+        """
+        () => {
+            const title = document.title;
+            const description = document.querySelector('meta[name="description"]')?.content || null;
+            const ogImages = Array.from(document.querySelectorAll('meta[property="og:image"]'))
+                .map(el => el.content)
+                .filter(Boolean);
+            
+            return {
+                title,
+                description,
+                og_images: ogImages,
+                og_image: ogImages[0] || null
+            };
+        }
+    """
     )
-
-    og_images = []
-    og_count = await page.locator('meta[property="og:image"]').count()
-    for i in range(og_count):
-        content = (
-            await page.locator('meta[property="og:image"]')
-            .nth(i)
-            .get_attribute("content")
-        )
-        if content:
-            og_images.append(content)
 
     return {
         "name": "extract_metadata",
-        "data": {
-            "title": title,
-            "description": description,
-            "og_images": og_images,
-            "og_image": og_images[0] if og_images else None,
-        },
+        "data": metadata,
     }
 
 
@@ -217,15 +247,7 @@ async def adaptive_scroll(page: Page) -> dict[str, int]:
         f"[dim]Found {img_count} images and {video_count} videos on initial page load[/dim]"
     )
 
-    if total_media < 10:
-        scroll_percent = 0.10
-        delay = 50
-    elif total_media < 50:
-        scroll_percent = 0.05
-        delay = 75
-    else:
-        scroll_percent = 0.02
-        delay = 150
+    scroll_percent, delay = get_scroll_config(total_media)
 
     console.print(
         f"[dim]Using {scroll_percent*100}% scroll step with {delay}ms delay[/dim]"
@@ -314,8 +336,14 @@ async def scrape(
             scroll_info = await adaptive_scroll(page)
             console.print("[dim green]✓ Scroll complete[/dim green]")
 
-            await page.wait_for_load_state("networkidle", timeout=5000)
-            console.print("[dim green]✓ Network idle reached[/dim green]")
+            # Reduced timeout and non-blocking - continue even if it times out
+            try:
+                await page.wait_for_load_state("networkidle", timeout=2000)
+                console.print("[dim green]✓ Network idle reached[/dim green]")
+            except Exception:
+                console.print(
+                    "[dim yellow]⚠ Network still active, continuing anyway[/dim yellow]"
+                )
 
             console.print("[cyan]Extracting page data...[/cyan]")
             screenshot_path = session_dir / "screenshot.png"
