@@ -141,6 +141,7 @@ async def extract_images_and_videos(
     (session_dir / "videos").mkdir(parents=True, exist_ok=True)
 
     download_queue: asyncio.Queue = asyncio.Queue()
+
     workers = [
         asyncio.create_task(download_worker(download_queue, captured_files))
         for _ in range(NUM_WORKERS)
@@ -284,6 +285,7 @@ async def scrape(
         page: Page | None = None
         try:
             page = await browser.new_page()
+
             successful_results: dict[str, dict[str, Any]] = {}
             failed_processors: list[str] = []
 
@@ -308,6 +310,7 @@ async def scrape(
             raise ValueError(f"Only 'camoufox' engine is supported")
 
         async with AsyncCamoufox(headless=headless, **camoufox_options) as browser:
+
             successful_results, failed_processors = await _run_processors(browser)
 
         duration_ms = (asyncio.get_event_loop().time() - start_time) * 1000
