@@ -3,22 +3,15 @@ import json
 import sys
 import re
 from pathlib import Path
-
-# from collections.abc import Coroutine
-from typing import Coroutine
 from typing import Any, Awaitable, Callable, Literal
 from datetime import datetime
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 from urllib.parse import urlparse
 
 import aiofiles
 from playwright.async_api import Page, Response
 from camoufox.async_api import AsyncCamoufox
 from rich.console import Console
-
-# from rich.progress import Progress, SpinnerColumn, TextColumn
-# from rich.panel import Panel
-# from rich.table import Table
 
 console = Console()
 OUTPUT_DIR = Path("scraped_data")
@@ -52,7 +45,6 @@ async def download_worker(
             break
 
         try:
-            # Body is already bytes, no need to await
             write_buffer.append((task, task.body))
             queue.task_done()
 
@@ -60,7 +52,6 @@ async def download_worker(
                 await _flush_buffer(write_buffer, captured_files)
                 write_buffer = []
         except Exception as e:
-            # console.print(f"[dim red]Failed to process {task.filename}:[/dim red] {e}")
             queue.task_done()
 
 
@@ -72,7 +63,6 @@ async def _flush_buffer(
     if not buffer:
         return
 
-    # Write all files in parallel
     await asyncio.gather(
         *[_write_file(task, body, captured_files) for task, body in buffer]
     )
@@ -149,12 +139,8 @@ async def on_response(
         url = response.url
         seen_urls.add(url)
 
-        # Check Content-Length header to skip small files before fetching body
         content_length = response.headers.get("content-length")
         if content_length and int(content_length) < MIN_FILE_SIZE:
-            # console.print(
-            #     f"[dim yellow]Skipped {url.split('/')[-1]}:[/dim yellow] too small ({content_length} bytes)"
-            # )
             return
 
         content_type = response.headers.get("content-type")
@@ -173,9 +159,6 @@ async def on_response(
         body = await response.body()
 
         if len(body) < MIN_FILE_SIZE:
-            console.print(
-                f"[dim yellow]Skipped {filename}:[/dim yellow] too small ({len(body)} bytes)"
-            )
             return
 
         download_queue.put_nowait(
@@ -183,8 +166,6 @@ async def on_response(
         )
     except Exception as e:
         console.print(f"[dim red]Failed to capture {response.url}:[/dim red] {e}")
-
-    pass
 
 
 async def extract_text(page: Page) -> dict[str, Any]:
@@ -227,19 +208,56 @@ async def extract_metadata(page: Page) -> dict[str, Any]:
     }
 
 
+async def adaptive_scroll(page: Page) -> dict[str, int]:
+    img_count = await page.locator("img").count()
+    video_count = await page.locator("video").count()
+    total_media = img_count + video_count
+
+    console.print(
+        f"[dim]Found {img_count} images and {video_count} videos on initial page load[/dim]"
+    )
+
+    if total_media < 10:
+        scroll_percent = 0.10
+        delay = 50
+    elif total_media < 50:
+        scroll_percent = 0.05
+        delay = 75
+    else:
+        scroll_percent = 0.02
+        delay = 150
+
+    console.print(
+        f"[dim]Using {scroll_percent*100}% scroll step with {delay}ms delay[/dim]"
+    )
+
+    await page.evaluate(
+        f"""
+        async () => {{
+            const totalHeight = document.scrollingElement.scrollHeight;
+            const viewportHeight = window.innerHeight;
+            const scrollableHeight = totalHeight - viewportHeight;
+            const scrollStep = Math.min(Math.max(scrollableHeight * {scroll_percent}, 100), 500);
+            const delay = {delay};
+            
+            while (document.scrollingElement.scrollTop + viewportHeight < totalHeight) {{
+                document.scrollingElement.scrollBy(0, scrollStep);
+                await new Promise(resolve => setTimeout(resolve, delay));
+            }}
+        }}
+        """
+    )
+
+    # return {
+    #     "initial_images": img_count,
+    #     "initial_videos": video_count,
+    #     "total_media": total_media,
+    #     "scroll_percent": scroll_percent,
+    #     "delay": delay,
+    # }
+
+
 type ProcessorType = list[Callable[[Page], Awaitable[dict[str, Any]]]]
-
-
-@dataclass
-class ScraperResult:
-    url: str
-    engine: str
-    success: bool
-    error: str | None
-    duration_ms: float
-    timestamp: str
-    results: dict[str, dict[str, Any]]
-    failed_processors: list[str]
 
 
 async def scrape(
@@ -272,7 +290,6 @@ async def scrape(
         for _ in range(NUM_WORKERS)
     ]
 
-    # Initialize variables for text/metadata extraction
     text_data = {"name": "extract_text", "data": [], "count": 0}
     metadata = {"name": "extract_metadata", "data": {}}
     screenshot_path = session_dir / "screenshot.png"
@@ -291,46 +308,15 @@ async def scrape(
         try:
             console.print(f"[cyan]Starting navigation (timeout={timeout}ms)...[/cyan]")
             await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
-            # console.print("[dim green]✓ Navigation complete[/dim green]")
+            await page.wait_for_timeout(1000)
 
-            scroll_percent = 0.50
-            console.print(
-                "[cyan]Scrolling to load lazy content (adaptive speed)...[/cyan]"
-            )
-            await page.evaluate(
-                format("""
-                async () => {
-                    const totalHeight = document.scrollingElement.scrollHeight;
-                    const viewportHeight = window.innerHeight;
-                    const scrollableHeight = totalHeight - viewportHeight;
-                    
-                    // Scroll 5% of total height at a time, min 100px, max 500px
-                    const scrollStep = Math.min(
-                        Math.max(scrollableHeight * {scroll_percent}, 100),
-                        500
-                    );
-                    
-                    // Adaptive delay: 50ms for short pages, up to 150ms for very long pages
-                    const delay = Math.min(50 + (scrollableHeight / 10000) * 50, 150);
-                    
-                    while (document.scrollingElement.scrollTop + window.innerHeight < document.scrollingElement.scrollHeight) {
-                        document.scrollingElement.scrollBy(0, scrollStep);
-                        await new Promise(resolve => setTimeout(resolve, delay));
-                    }
-                }
-            """, str(scroll_percent))
-            )
+            console.print("[cyan]Scrolling to load lazy content...[/cyan]")
+            scroll_info = await adaptive_scroll(page)
             console.print("[dim green]✓ Scroll complete[/dim green]")
 
-            # console.print("[cyan]Instant scroll to bottom...[/cyan]")
-            # await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-            # console.print("[dim green]✓ Scrolled to bottom[/dim green]")
-
-            # console.print("[cyan]Waiting for network idle (timeout=15000ms)...[/cyan]")
             await page.wait_for_load_state("networkidle", timeout=5000)
             console.print("[dim green]✓ Network idle reached[/dim green]")
 
-            # Extract text and metadata in parallel with screenshot
             console.print("[cyan]Extracting page data...[/cyan]")
             screenshot_path = session_dir / "screenshot.png"
 
@@ -342,7 +328,6 @@ async def scrape(
             console.print("[dim green]✓ Page data extracted[/dim green]")
 
         except Exception as e:
-            error_msg = str(e)
             console.print(f"[yellow]Warning during scraping: {e}[/yellow]")
             console.print("[yellow]Continuing to save captured media...[/yellow]")
             text_data = {
@@ -360,7 +345,6 @@ async def scrape(
             await download_queue.put(None)
         await asyncio.gather(*workers)
 
-    # Print summary
     total_count = len(captured_files["images"]) + len(captured_files["videos"])
     console.print(f"\n[bold green]✓ Download complete![/bold green]")
     console.print(f"[cyan]Total files:[/cyan] {total_count}")
@@ -368,7 +352,6 @@ async def scrape(
     console.print(f"[cyan]Videos:[/cyan] {len(captured_files['videos'])}")
     console.print(f"[cyan]Saved to:[/cyan] {session_dir}")
 
-    # Save results to JSON
     result_data = {
         "url": url,
         "timestamp": timestamp,
@@ -392,19 +375,11 @@ async def scrape(
     return result_data
 
 
-async def main(url: str, processors: ProcessorType):
-    pass
-
-
 if __name__ == "__main__":
     url = sys.argv[1] if len(sys.argv) > 1 else None
     if not url:
         console.print("[bold red]Error:[/bold red] No URL provided")
         console.print("[yellow]Usage:[/yellow] python scraper_2nd_attempt.py <url>")
-        console.print(
-            "[yellow]Example:[/yellow] python scraper_2nd_attempt.py https://example.com"
-        )
         sys.exit(1)
 
-    extractors = [extract_text, extract_metadata]
     asyncio.run(scrape(url))
